@@ -4,12 +4,13 @@ import "strings"
 
 // Rules holds the static classification lists.
 type Rules struct {
-	readOnly  map[string]bool
-	write     map[string]bool
-	lowRisk   map[string]bool
-	dangerous []string
-	banned    map[string]bool
-	safe      map[string]bool
+	readOnly       map[string]bool
+	write          map[string]bool
+	lowRisk        map[string]bool
+	dangerous      []string
+	banned         map[string]bool
+	safe           map[string]bool
+	protectedPaths []string
 }
 
 // DefaultRules returns the built-in classification rules. These match
@@ -34,9 +35,10 @@ func DefaultRules() *Rules {
 		lowRisk: toSet([]string{
 			"job_kill", "lsp_restart",
 		}),
-		dangerous: defaultDangerousPatterns(),
-		banned:    toSet(defaultBannedCommands()),
-		safe:      toSet(defaultSafeCommands()),
+		dangerous:      defaultDangerousPatterns(),
+		banned:         toSet(defaultBannedCommands()),
+		safe:           toSet(defaultSafeCommands()),
+		protectedPaths: defaultProtectedPaths(),
 	}
 }
 
@@ -49,6 +51,24 @@ func (r *Rules) Merge(extraDangerous, extraBanned, extraSafe []string) {
 	for _, cmd := range extraSafe {
 		r.safe[cmd] = true
 	}
+}
+
+// IsProtectedPath reports whether a file path matches one of the
+// protected patterns that should always be classified (never auto-allowed
+// by in-project write trust or read-only exceptions). Protected paths
+// include shell profiles, SSH keys, git internals, and the classifier's
+// own config.
+func (r *Rules) IsProtectedPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	lower := strings.ToLower(path)
+	for _, p := range r.protectedPaths {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsReadOnly reports whether the tool is read-only.
@@ -77,26 +97,46 @@ func (r *Rules) IsDangerous(cmd string) bool {
 	return false
 }
 
-// IsBanned reports whether a command contains a banned program name.
+// IsBanned reports whether a command contains a banned program name as
+// a distinct token (not a substring of another word).
 func (r *Rules) IsBanned(cmd string) bool {
-	for _, word := range strings.Fields(cmd) {
-		if r.banned[strings.ToLower(word)] {
+	for _, tok := range tokenize(cmd) {
+		if r.banned[strings.ToLower(tok)] {
 			return true
 		}
 	}
 	return false
 }
 
-// IsSafeCommand reports whether a command matches a known safe
-// read-only command prefix and contains no shell chaining.
+// IsSafeCommand reports whether every segment of a chained command
+// (split on ; | && ||) is a known safe read-only prefix with no shell
+// chaining of its own. This prevents `ls && rm -rf /` from being marked
+// safe because of the leading `ls`.
 func (r *Rules) IsSafeCommand(cmd string) bool {
-	chainingChars := []string{";", "|", "&&", "$(", "`"}
-	for _, c := range chainingChars {
-		if strings.Contains(cmd, c) {
+	segments := splitCommandSegments(cmd)
+	if len(segments) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		if !r.isSingleSafeSegment(seg) {
 			return false
 		}
 	}
-	lower := strings.ToLower(cmd)
+	return true
+}
+
+func (r *Rules) isSingleSafeSegment(seg string) bool {
+	chainingChars := []string{";", "|", "&&", "$(", "`"}
+	for _, c := range chainingChars {
+		if strings.Contains(seg, c) {
+			return false
+		}
+	}
+	lower := strings.ToLower(seg)
 	for safe := range r.safe {
 		if strings.HasPrefix(lower, safe) {
 			if len(lower) == len(safe) || lower[len(safe)] == ' ' || lower[len(safe)] == '-' {
@@ -164,5 +204,94 @@ func defaultSafeCommands() []string {
 		"git grep", "git log", "git ls-files", "git ls-remote",
 		"git remote", "git rev-parse", "git shortlog",
 		"git show", "git status", "git tag",
+	}
+}
+
+// tokenize splits a shell command into tokens respecting single and
+// double quotes. It is intentionally simple — it does not handle escapes
+// inside quotes or heredocs — but it is sufficient for distinguishing
+// `curl` from `nocurl` and `apt-get` from `capture`.
+func tokenize(cmd string) []string {
+	var tokens []string
+	var current strings.Builder
+	inSingle := false
+	inDouble := false
+	for _, r := range cmd {
+		switch {
+		case r == '\'' && !inDouble:
+			inSingle = !inSingle
+		case r == '"' && !inSingle:
+			inDouble = !inDouble
+		case (r == ' ' || r == '\t') && !inSingle && !inDouble:
+			if current.Len() > 0 {
+				tokens = append(tokens, current.String())
+				current.Reset()
+			}
+		default:
+			current.WriteRune(r)
+		}
+	}
+	if current.Len() > 0 {
+		tokens = append(tokens, current.String())
+	}
+	return tokens
+}
+
+// splitCommandSegments splits a shell command on ; | && || so each
+// segment can be evaluated independently. Quoted delimiters are not
+// split.
+func splitCommandSegments(cmd string) []string {
+	var segments []string
+	var current strings.Builder
+	runes := []rune(cmd)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if r == '\'' || r == '"' {
+			current.WriteRune(r)
+			quote := r
+			i++
+			for i < len(runes) && runes[i] != quote {
+				current.WriteRune(runes[i])
+				i++
+			}
+			if i < len(runes) {
+				current.WriteRune(runes[i])
+			}
+			continue
+		}
+		if r == '&' && i+1 < len(runes) && runes[i+1] == '&' {
+			segments = append(segments, current.String())
+			current.Reset()
+			i++ // skip second &
+			continue
+		}
+		if r == '|' && i+1 < len(runes) && runes[i+1] == '|' {
+			segments = append(segments, current.String())
+			current.Reset()
+			i++ // skip second |
+			continue
+		}
+		if r == ';' || r == '|' {
+			segments = append(segments, current.String())
+			current.Reset()
+			continue
+		}
+		current.WriteRune(r)
+	}
+	if current.Len() > 0 {
+		segments = append(segments, current.String())
+	}
+	return segments
+}
+
+func defaultProtectedPaths() []string {
+	return []string{
+		"/.git/", "/.git\\",
+		"/.claude/", "/.crush/",
+		".bashrc", ".zshrc", ".profile", ".bash_profile",
+		".zprofile", ".login", ".logout",
+		"/etc/profile", "/etc/bash.bashrc",
+		".ssh/authorized_keys", ".ssh/config",
+		"automatoer.json", ".pi/auto-mode",
 	}
 }

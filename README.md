@@ -12,10 +12,21 @@ three-tier pipeline, and writes a decision to stdout:
 
 1. **Static rules** — read-only tools auto-allow; dangerous patterns
    (`rm -rf`, `--force`, `chmod 777`, package installs) and banned
-   commands (`curl`, `sudo`, `ssh`) auto-deny
+   commands (`curl`, `sudo`, `ssh`) auto-deny. Protected paths (`.git/`,
+   shell profiles, SSH keys, the classifier's own config) always route
+   to the LLM classifier. Chained commands (`&&`, `;`, `|`) are split
+   and each segment is evaluated independently so `ls && rm -rf /` is
+   never marked safe.
 2. **LLM classifier** — a two-stage pipeline (fast filter + chain-of-thought
-   review) evaluates ambiguous commands
-3. **Escalate** — if the classifier can't decide, it exits cleanly
+   review) evaluates ambiguous commands. When a transcript is provided
+   via `include_transcript`, the classifier sees user messages and tool
+   calls (assistant prose and tool outputs stripped) so it can judge
+   intent and detect prompt injection.
+3. **Quotas** — consecutive (default 3) and total (default 20) denial
+   counters pause classification and escalate to the host prompt,
+   preventing runaway agents from silently destroying things. Counters
+   persist per session in `~/.local/state/automatoer/`.
+4. **Escalate** — if the classifier can't decide, it exits cleanly
    and lets the host tool prompt the user
 
 ## Install
@@ -37,12 +48,28 @@ Create `~/.config/automatoer/automatoer.json`:
   },
   "classifier_timeout": 5,
   "trust_project_writes": true,
-  "output_format": "crush"
+  "output_format": "crush",
+  "fail_open": false,
+  "max_consecutive_denials": 3,
+  "max_total_denials": 20,
+  "state_dir": "~/.local/state/automatoer"
 }
 ```
 
 The model is optional. Without it, automatoer runs in rules-only mode
-(static allow/deny, ambiguous commands escalate).
+(static allow/deny, ambiguous commands escalate). Protected paths always
+require a classifier; without one they escalate.
+
+### Quotas and fail behavior
+
+`max_consecutive_denials` (default 3) and `max_total_denials` (default 20)
+pause classification when exceeded: the next denial escalates to the host
+prompt with a `[auto-mode] PAUSED` reason including the counters. State
+persists per session in `state_dir` (default `~/.local/state/automatoer`).
+
+`fail_open` (default false) controls what happens when the classifier is
+unavailable or returns an unparsable response. When false, failures
+escalate to the host prompt; when true, they auto-allow.
 
 ### Supported providers
 

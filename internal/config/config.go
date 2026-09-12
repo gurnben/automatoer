@@ -22,6 +22,23 @@ type Config struct {
 	TrustProjectWrites *bool       `json:"trust_project_writes,omitempty"`
 	OutputFormat       string      `json:"output_format,omitempty"`
 
+	// FailOpen controls behavior when the classifier is unavailable or
+	// returns an unparsable response. When false (default), failures
+	// escalate to the host prompt; when true, they auto-allow.
+	FailOpen bool `json:"fail_open,omitempty"`
+
+	// MaxConsecutiveDenials pauses classification after this many
+	// consecutive denials (0 = no limit). Default 3.
+	MaxConsecutiveDenials int `json:"max_consecutive_denials,omitempty"`
+
+	// MaxTotalDenials pauses classification after this many total denials
+	// in a session (0 = no limit). Default 20.
+	MaxTotalDenials int `json:"max_total_denials,omitempty"`
+
+	// StateDir is where quota state files are stored per session.
+	// Defaults to ~/.local/state/automatoer.
+	StateDir string `json:"state_dir,omitempty"`
+
 	// User-supplied extensions to the built-in lists. These are merged
 	// with (not replace) the defaults.
 	ExtraDangerousPatterns []string `json:"dangerous_patterns,omitempty"`
@@ -35,6 +52,11 @@ type ModelConfig struct {
 	Model    string `json:"model"`
 	APIKey   string `json:"api_key,omitempty"`
 	BaseURL  string `json:"base_url,omitempty"`
+	// MaxTokens caps the completion length. Reasoning models need a
+	// generous budget so they can finish thinking and still emit the
+	// final answer; too low and the completion is truncated with empty
+	// content. Default 1024.
+	MaxTokens int `json:"max_tokens,omitempty"`
 }
 
 // Defaults fills in zero-value fields with sensible defaults.
@@ -48,6 +70,19 @@ func (c *Config) Defaults() {
 	}
 	if c.OutputFormat == "" {
 		c.OutputFormat = "crush"
+	}
+	if c.MaxConsecutiveDenials <= 0 {
+		c.MaxConsecutiveDenials = 3
+	}
+	if c.MaxTotalDenials <= 0 {
+		c.MaxTotalDenials = 20
+	}
+	if c.StateDir == "" {
+		home, _ := os.UserHomeDir()
+		c.StateDir = filepath.Join(home, ".local", "state", appName)
+	}
+	if c.Model.MaxTokens <= 0 {
+		c.Model.MaxTokens = 1024
 	}
 }
 

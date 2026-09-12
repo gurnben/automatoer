@@ -13,11 +13,12 @@ import (
 // Input is the parsed hook payload from stdin. Fields are normalized
 // from both Crush and Claude Code formats.
 type Input struct {
-	ToolName  string         `json:"tool_name"`
-	ToolInput map[string]any `json:"tool_input"`
-	CWD       string         `json:"cwd"`
-	SessionID string         `json:"session_id"`
-	Event     string         `json:"event"`
+	ToolName   string         `json:"tool_name"`
+	ToolInput  map[string]any `json:"tool_input"`
+	CWD        string         `json:"cwd"`
+	SessionID  string         `json:"session_id"`
+	Event      string         `json:"event"`
+	Transcript string         `json:"transcript,omitempty"`
 }
 
 // Command extracts the shell command from the tool input, if present.
@@ -70,6 +71,9 @@ func ReadInput(r io.Reader) (Input, error) {
 	}
 	if v, ok := raw["hook_event_name"]; ok {
 		_ = json.Unmarshal(v, &input.Event)
+	}
+	if v, ok := raw["transcript"]; ok {
+		_ = json.Unmarshal(v, &input.Transcript)
 	}
 
 	if input.ToolInput == nil {

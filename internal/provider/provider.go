@@ -9,9 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // GenerateFunc is a function that sends a prompt to an LLM and returns
@@ -25,12 +25,17 @@ var defaultProviderURLs = map[string]string{
 }
 
 // New creates a GenerateFunc from the given provider configuration.
-func New(providerName, model, apiKey, baseURL string) (GenerateFunc, error) {
+// maxTokens caps the completion length; reasoning models need a generous
+// budget so they can finish thinking and still emit the final answer.
+func New(providerName, model, apiKey, baseURL string, maxTokens int) (GenerateFunc, error) {
 	if apiKey == "" {
 		return nil, fmt.Errorf("API key is required for provider %q", providerName)
 	}
 	if model == "" {
 		return nil, fmt.Errorf("model is required for provider %q", providerName)
+	}
+	if maxTokens <= 0 {
+		maxTokens = 1024
 	}
 
 	if baseURL == "" {
@@ -41,22 +46,25 @@ func New(providerName, model, apiKey, baseURL string) (GenerateFunc, error) {
 		}
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	// No hardcoded client timeout: the caller's context (the classifier
+	// timeout) governs cancellation, so long reasoning completions are
+	// not cut off by a fixed 30s wall.
+	client := &http.Client{}
 
 	switch strings.ToLower(providerName) {
 	case "anthropic":
-		return anthropicGenerate(client, baseURL, model, apiKey), nil
+		return anthropicGenerate(client, baseURL, model, apiKey, maxTokens), nil
 	default:
-		return openaiGenerate(client, baseURL, model, apiKey), nil
+		return openaiGenerate(client, baseURL, model, apiKey, maxTokens), nil
 	}
 }
 
 // openaiGenerate returns a GenerateFunc for OpenAI-compatible APIs.
-func openaiGenerate(client *http.Client, baseURL, model, apiKey string) GenerateFunc {
+func openaiGenerate(client *http.Client, baseURL, model, apiKey string, maxTokens int) GenerateFunc {
 	return func(ctx context.Context, prompt string) (string, error) {
 		body := map[string]any{
 			"model":       model,
-			"max_tokens":  256,
+			"max_tokens":  maxTokens,
 			"temperature": 0,
 			"messages": []map[string]string{
 				{"role": "user", "content": prompt},
@@ -82,11 +90,13 @@ func openaiGenerate(client *http.Client, baseURL, model, apiKey string) Generate
 		if resp.StatusCode != http.StatusOK {
 			return "", fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
 		}
+		slog.Debug("OpenAI-compat raw response", "body", string(respBody))
 
 		var result struct {
 			Choices []struct {
 				Message struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
 				} `json:"message"`
 			} `json:"choices"`
 		}
@@ -96,16 +106,25 @@ func openaiGenerate(client *http.Client, baseURL, model, apiKey string) Generate
 		if len(result.Choices) == 0 {
 			return "", fmt.Errorf("no choices in response")
 		}
-		return result.Choices[0].Message.Content, nil
+		// Reasoning models (e.g. gemma thinking variants served by
+		// llama.cpp) emit their chain of thought into reasoning_content
+		// and may leave content empty, especially when the completion is
+		// truncated. Prefer content; fall back to reasoning_content so the
+		// parser still has something to work with.
+		content := result.Choices[0].Message.Content
+		if strings.TrimSpace(content) == "" {
+			content = result.Choices[0].Message.ReasoningContent
+		}
+		return content, nil
 	}
 }
 
 // anthropicGenerate returns a GenerateFunc for the Anthropic Messages API.
-func anthropicGenerate(client *http.Client, baseURL, model, apiKey string) GenerateFunc {
+func anthropicGenerate(client *http.Client, baseURL, model, apiKey string, maxTokens int) GenerateFunc {
 	return func(ctx context.Context, prompt string) (string, error) {
 		body := map[string]any{
 			"model":      model,
-			"max_tokens": 256,
+			"max_tokens": maxTokens,
 			"messages": []map[string]string{
 				{"role": "user", "content": prompt},
 			},

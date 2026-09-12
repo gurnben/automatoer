@@ -45,6 +45,11 @@ type Result struct {
 type Config struct {
 	Timeout            time.Duration
 	TrustProjectWrites bool
+	// FailOpen controls behavior when the classifier is unavailable or
+	// returns an unparsable response. When true, failures auto-allow;
+	// when false (default), failures escalate to the host prompt and
+	// unparsable stage-2 output denies conservatively.
+	FailOpen bool
 }
 
 // Classifier evaluates tool calls through static rules and optionally
@@ -66,7 +71,7 @@ func New(generate provider.GenerateFunc, cfg Config, rules *Rules) *Classifier {
 }
 
 // Classify evaluates a tool call and returns a verdict.
-func (c *Classifier) Classify(ctx context.Context, toolName, command, filePath, cwd string) Result {
+func (c *Classifier) Classify(ctx context.Context, toolName, command, filePath, cwd, transcript string) Result {
 	toolName = strings.ToLower(toolName)
 
 	// Tier 1: Static rules.
@@ -75,13 +80,31 @@ func (c *Classifier) Classify(ctx context.Context, toolName, command, filePath, 
 	}
 
 	if c.config.TrustProjectWrites && c.rules.IsWriteTool(toolName) {
-		if filePath != "" && isInProject(filePath, cwd) {
+		if filePath != "" && isInProject(filePath, cwd) && !c.rules.IsProtectedPath(filePath) {
 			return Result{Verdict: VerdictAllow}
 		}
 	}
 
 	if c.rules.IsLowRisk(toolName) {
 		return Result{Verdict: VerdictAllow}
+	}
+
+	// Protected paths always go to the classifier (or escalate if no
+	// classifier is configured). They are never auto-allowed by read-only
+	// or in-project write trust.
+	if c.rules.IsProtectedPath(filePath) {
+		if c.generate == nil {
+			return Result{Verdict: VerdictEscalate, Reason: "protected path requires classification"}
+		}
+		paramsJSON := "{}"
+		if command != "" {
+			data, _ := json.Marshal(map[string]string{"command": command})
+			paramsJSON = string(data)
+		} else if filePath != "" {
+			data, _ := json.Marshal(map[string]string{"file_path": filePath})
+			paramsJSON = string(data)
+		}
+		return c.runLLM(ctx, cwd, toolName, paramsJSON, transcript)
 	}
 
 	if command != "" {
@@ -116,31 +139,51 @@ func (c *Classifier) Classify(ctx context.Context, toolName, command, filePath, 
 		paramsJSON = string(data)
 	}
 
-	return c.runLLM(ctx, cwd, toolName, paramsJSON)
+	return c.runLLM(ctx, cwd, toolName, paramsJSON, transcript)
 }
 
-func (c *Classifier) runLLM(ctx context.Context, cwd, toolName, paramsJSON string) Result {
+func (c *Classifier) runLLM(ctx context.Context, cwd, toolName, paramsJSON, transcript string) Result {
 	ctx, cancel := context.WithTimeout(ctx, c.config.Timeout)
 	defer cancel()
 
-	stage1Output, err := c.generate(ctx, Stage1Prompt(cwd, toolName, paramsJSON))
+	stage1Output, err := c.generate(ctx, Stage1Prompt(cwd, toolName, paramsJSON, transcript))
 	if err != nil {
 		slog.Warn("Classifier Stage 1 failed", "error", err, "tool", toolName)
-		return Result{Verdict: VerdictEscalate, Reason: fmt.Sprintf("classifier unavailable: %s", err)}
+		return c.failResult(fmt.Sprintf("classifier unavailable: %s", err))
 	}
+	slog.Debug("Classifier Stage 1 raw output", "output", stage1Output)
 
 	if ParseStage1(stage1Output) == VerdictAllow {
 		return Result{Verdict: VerdictAllow}
 	}
 
-	stage2Output, err := c.generate(ctx, Stage2Prompt(cwd, toolName, paramsJSON))
+	stage2Output, err := c.generate(ctx, Stage2Prompt(cwd, toolName, paramsJSON, transcript))
 	if err != nil {
 		slog.Warn("Classifier Stage 2 failed", "error", err, "tool", toolName)
-		return Result{Verdict: VerdictEscalate, Reason: fmt.Sprintf("classifier Stage 2 unavailable: %s", err)}
+		return c.failResult(fmt.Sprintf("classifier Stage 2 unavailable: %s", err))
 	}
+	slog.Debug("Classifier Stage 2 raw output", "output", stage2Output)
 
 	s2 := ParseStage2(stage2Output)
+	if s2.Verdict == VerdictEscalate && strings.Contains(s2.Reason, "unparseable") {
+		// Unparsable classifier output: deny conservatively unless
+		// fail-open is configured (matches pi-auto-mode semantics).
+		if c.config.FailOpen {
+			return Result{Verdict: VerdictAllow, Reason: "unparsable classifier output; fail-open"}
+		}
+		return Result{Verdict: VerdictDeny, Reason: "unparsable classifier output; blocking conservatively"}
+	}
 	return Result{Verdict: s2.Verdict, Reason: s2.Reason}
+}
+
+// failResult maps a classifier-unavailable condition to a verdict based
+// on the fail-open setting: allow when open, escalate (host prompts)
+// when closed.
+func (c *Classifier) failResult(reason string) Result {
+	if c.config.FailOpen {
+		return Result{Verdict: VerdictAllow, Reason: reason + "; fail-open"}
+	}
+	return Result{Verdict: VerdictEscalate, Reason: reason}
 }
 
 func isInProject(path, cwd string) bool {

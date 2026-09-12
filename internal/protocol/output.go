@@ -22,6 +22,11 @@ type Decision string
 const (
 	DecisionAllow    Decision = "allow"
 	DecisionDeny     Decision = "deny"
+	// DecisionEscalate means the classifier has no opinion and the host
+	// should prompt the user. In Crush mode this maps to exit 0 with no
+	// decision (falls through to the normal permission flow). In Claude
+	// Code mode it maps to permissionDecision="ask" — a valid value that
+	// tells Claude Code to show its own prompt.
 	DecisionEscalate Decision = "escalate"
 )
 
@@ -39,10 +44,18 @@ func WriteOutput(w io.Writer, out Output, format OutputFormat) error {
 
 	switch format {
 	case FormatClaudeCode:
+		decision := string(out.Decision)
+		if out.Decision == DecisionEscalate {
+			// Claude Code's PreToolUse accepts allow/deny/ask; "escalate"
+			// is not a valid value and would be treated as allow. Map to
+			// "ask" so the host prompts the user instead of silently
+			// allowing.
+			decision = "ask"
+		}
 		data, err = json.Marshal(claudeCodeOutput{
 			HookSpecificOutput: claudeCodeHSO{
 				HookEventName:            "PreToolUse",
-				PermissionDecision:       string(out.Decision),
+				PermissionDecision:       decision,
 				PermissionDecisionReason: out.Reason,
 			},
 		})

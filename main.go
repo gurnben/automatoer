@@ -25,10 +25,15 @@ import (
 	"github.com/gurnben/automatoer/internal/config"
 	"github.com/gurnben/automatoer/internal/protocol"
 	"github.com/gurnben/automatoer/internal/provider"
+	"github.com/gurnben/automatoer/internal/state"
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	level := slog.LevelWarn
+	if os.Getenv("AUTOMATOER_DEBUG") != "" {
+		level = slog.LevelDebug
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "automatoer: %s\n", err)
@@ -54,7 +59,7 @@ func run() error {
 	if cfg.Model.Model != "" && cfg.Model.Provider != "" {
 		apiKey := cfg.ResolveAPIKey()
 		if apiKey != "" {
-			g, err := provider.New(cfg.Model.Provider, cfg.Model.Model, apiKey, cfg.Model.BaseURL)
+			g, err := provider.New(cfg.Model.Provider, cfg.Model.Model, apiKey, cfg.Model.BaseURL, cfg.Model.MaxTokens)
 			if err != nil {
 				slog.Warn("Failed to build classifier model, running rules-only", "error", err)
 			} else {
@@ -66,6 +71,7 @@ func run() error {
 	cl := classifier.New(generate, classifier.Config{
 		Timeout:            time.Duration(cfg.ClassifierTimeout) * time.Second,
 		TrustProjectWrites: cfg.TrustProjectWrites != nil && *cfg.TrustProjectWrites,
+		FailOpen:           cfg.FailOpen,
 	}, rules)
 
 	result := cl.Classify(
@@ -74,28 +80,50 @@ func run() error {
 		input.Command(),
 		input.FilePath(),
 		input.CWD,
+		input.Transcript,
 	)
+
+	quotas := state.NewManager(cfg.StateDir)
+	q := quotas.Load(input.SessionID)
 
 	format := protocol.OutputFormat(cfg.OutputFormat)
 	var decision protocol.Decision
+	var reason string
 	switch result.Verdict {
 	case classifier.VerdictAllow:
 		decision = protocol.DecisionAllow
+		quotas.RecordAllow(input.SessionID)
 	case classifier.VerdictDeny:
-		decision = protocol.DecisionDeny
+		quotas.RecordDenial(input.SessionID)
+		q = quotas.Load(input.SessionID)
+		if (cfg.MaxConsecutiveDenials > 0 && q.ConsecutiveDenials >= cfg.MaxConsecutiveDenials) ||
+			(cfg.MaxTotalDenials > 0 && q.TotalDenials >= cfg.MaxTotalDenials) {
+			decision = protocol.DecisionEscalate
+			reason = fmt.Sprintf("[auto-mode] PAUSED after %d consecutive / %d total denials: %s",
+				q.ConsecutiveDenials, q.TotalDenials, result.Reason)
+		} else {
+			decision = protocol.DecisionDeny
+			reason = fmt.Sprintf("[classifier] Blocked (%d/%d consecutive, %d/%d total): %s",
+				q.ConsecutiveDenials, cfg.MaxConsecutiveDenials,
+				q.TotalDenials, cfg.MaxTotalDenials, result.Reason)
+		}
 	case classifier.VerdictEscalate:
 		decision = protocol.DecisionEscalate
+		reason = result.Reason
 	}
 
 	if err := protocol.WriteOutput(os.Stdout, protocol.Output{
 		Decision: decision,
-		Reason:   result.Reason,
+		Reason:   reason,
 	}, format); err != nil {
 		return fmt.Errorf("output: %w", err)
 	}
 
-	// Exit 2 for deny (Claude Code compatible).
-	if result.Verdict == classifier.VerdictDeny {
+	// Exit 2 for deny (Claude Code compatible). Key off the final
+	// decision, not the raw classifier verdict: a quota-paused denial is
+	// downgraded to escalate and must exit 0 so the host prompts the user
+	// instead of force-blocking.
+	if decision == protocol.DecisionDeny {
 		os.Exit(2)
 	}
 
