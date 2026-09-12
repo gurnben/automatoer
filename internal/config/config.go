@@ -39,6 +39,26 @@ type Config struct {
 	// Defaults to ~/.local/state/automatoer.
 	StateDir string `json:"state_dir,omitempty"`
 
+	// Environment is prose describing trusted repos, domains, buckets,
+	// and services. Entries are injected as bullets into the classifier
+	// prompts so the model can judge what is in-bounds (e.g. "Trusted
+	// repo: the working repository and its git remotes").
+	Environment []string `json:"environment,omitempty"`
+
+	// PromptStage1File overrides the built-in fast-filter prompt with a
+	// template file. Supported placeholders: {{cwd}}, {{tool}},
+	// {{params}}, {{environment}}, {{transcript}}. Omitted placeholders
+	// render as nothing; an unreadable file falls back to the built-in.
+	PromptStage1File string `json:"prompt_stage1_file,omitempty"`
+
+	// PromptStage2File overrides the built-in chain-of-thought review
+	// prompt. Same placeholders as prompt_stage1_file.
+	PromptStage2File string `json:"prompt_stage2_file,omitempty"`
+
+	// TranscriptMaxChars caps the reasoning-blind transcript excerpt
+	// passed to the classifier. Default 24000.
+	TranscriptMaxChars int `json:"transcript_max_chars,omitempty"`
+
 	// User-supplied extensions to the built-in lists. These are merged
 	// with (not replace) the defaults.
 	ExtraDangerousPatterns []string `json:"dangerous_patterns,omitempty"`

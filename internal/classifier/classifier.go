@@ -50,6 +50,33 @@ type Config struct {
 	// when false (default), failures escalate to the host prompt and
 	// unparsable stage-2 output denies conservatively.
 	FailOpen bool
+	// Prompts holds optional custom classifier prompt templates. Empty
+	// templates fall back to the built-ins.
+	Prompts PromptSet
+	// Environment is prose describing trusted repos, domains, buckets,
+	// and services. It is injected into the classifier prompts so the
+	// model can judge what is in-bounds.
+	Environment []string
+	// TranscriptMaxChars caps the reasoning-blind transcript excerpt
+	// passed to the classifier. 0 uses the default cap.
+	TranscriptMaxChars int
+}
+
+// defaultTranscriptMaxChars is the default cap on the reasoning-blind
+// transcript excerpt passed to the LLM classifier.
+const defaultTranscriptMaxChars = 24000
+
+// capTranscript truncates the transcript to the configured budget,
+// keeping the tail (the most recent context) intact.
+func (c *Config) capTranscript(transcript string) string {
+	max := c.TranscriptMaxChars
+	if max <= 0 {
+		max = defaultTranscriptMaxChars
+	}
+	if len(transcript) <= max {
+		return transcript
+	}
+	return transcript[len(transcript)-max:]
 }
 
 // Classifier evaluates tool calls through static rules and optionally
@@ -145,8 +172,9 @@ func (c *Classifier) Classify(ctx context.Context, toolName, command, filePath, 
 func (c *Classifier) runLLM(ctx context.Context, cwd, toolName, paramsJSON, transcript string) Result {
 	ctx, cancel := context.WithTimeout(ctx, c.config.Timeout)
 	defer cancel()
+	transcript = c.config.capTranscript(transcript)
 
-	stage1Output, err := c.generate(ctx, Stage1Prompt(cwd, toolName, paramsJSON, transcript))
+	stage1Output, err := c.generate(ctx, c.config.Prompts.RenderStage1(cwd, toolName, paramsJSON, c.config.Environment, transcript))
 	if err != nil {
 		slog.Warn("Classifier Stage 1 failed", "error", err, "tool", toolName)
 		return c.failResult(fmt.Sprintf("classifier unavailable: %s", err))
@@ -157,7 +185,7 @@ func (c *Classifier) runLLM(ctx context.Context, cwd, toolName, paramsJSON, tran
 		return Result{Verdict: VerdictAllow}
 	}
 
-	stage2Output, err := c.generate(ctx, Stage2Prompt(cwd, toolName, paramsJSON, transcript))
+	stage2Output, err := c.generate(ctx, c.config.Prompts.RenderStage2(cwd, toolName, paramsJSON, c.config.Environment, transcript))
 	if err != nil {
 		slog.Warn("Classifier Stage 2 failed", "error", err, "tool", toolName)
 		return c.failResult(fmt.Sprintf("classifier Stage 2 unavailable: %s", err))

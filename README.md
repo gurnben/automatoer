@@ -42,9 +42,10 @@ Create `~/.config/automatoer/automatoer.json`:
 ```json
 {
   "model": {
-    "provider": "anthropic",
+    "provider": "openai",
     "model": "claude-haiku-4-20250414",
-    "api_key": "$ANTHROPIC_API_KEY"
+    "api_key": "$ANTHROPIC_API_KEY",
+    "max_tokens": 1024
   },
   "classifier_timeout": 5,
   "trust_project_writes": true,
@@ -52,13 +53,61 @@ Create `~/.config/automatoer/automatoer.json`:
   "fail_open": false,
   "max_consecutive_denials": 3,
   "max_total_denials": 20,
-  "state_dir": "~/.local/state/automatoer"
+  "state_dir": "~/.local/state/automatoer",
+  "environment": [
+    "Trusted repo: the working repository and its git remotes",
+    "Trusted domains: api.github.com"
+  ],
+  "prompt_stage1_file": "",
+  "prompt_stage2_file": "",
+  "transcript_max_chars": 24000
 }
 ```
 
 The model is optional. Without it, automatoer runs in rules-only mode
 (static allow/deny, ambiguous commands escalate). Protected paths always
 require a classifier; without one they escalate.
+
+### Customizing the classifier
+
+**Model and token budget.** `model.provider`, `model.model`,
+`model.api_key`, and `model.base_url` pick the classifier model;
+`model.max_tokens` caps the completion length. Reasoning models (e.g.
+Gemma thinking variants served by llama.cpp) emit their chain of thought
+before the final answer and need a generous budget — if the model's
+`content` comes back empty, raise `max_tokens`. Reasoning output is also
+parsed as a fallback when `content` is empty.
+
+**Environment context.** `environment` entries are prose, not regex —
+they are rendered as bullets into both classifier prompts so the model
+can judge what is in-bounds:
+
+```json
+"environment": [
+  "Trusted repo: the repository automatoer started in and its git remotes",
+  "Trusted internal domains: *.corp.internal"
+]
+```
+
+**Custom prompts.** `prompt_stage1_file` and `prompt_stage2_file` point
+at template files that replace the built-in fast-filter and
+chain-of-thought prompts. Supported placeholders:
+
+| Placeholder         | Renders                                                       |
+|---------------------|---------------------------------------------------------------|
+| `{{cwd}}`           | Working directory                                             |
+| `{{tool}}`          | Tool name (e.g. `bash`)                                       |
+| `{{params}}`        | Tool input as JSON                                            |
+| `{{environment}}`   | Bulleted `environment` config, or nothing when unset          |
+| `{{transcript}}`    | Labeled reasoning-blind transcript, or nothing when unset     |
+
+Omitted placeholders render as nothing; unreadable files fall back to
+the built-in templates so classification never breaks.
+
+**Transcript window.** When the host supplies a transcript
+(crush's `include_transcript`), `transcript_max_chars` caps how much of
+it is passed to the classifier, keeping the tail (most recent context).
+Default 24000.
 
 ### Quotas and fail behavior
 

@@ -68,10 +68,21 @@ func run() error {
 		}
 	}
 
+	prompts := classifier.LoadPromptSet(cfg.PromptStage1File, cfg.PromptStage2File)
+	if cfg.PromptStage1File != "" && prompts.Stage1 == "" {
+		slog.Warn("Failed to read stage 1 prompt file, using built-in template", "path", cfg.PromptStage1File)
+	}
+	if cfg.PromptStage2File != "" && prompts.Stage2 == "" {
+		slog.Warn("Failed to read stage 2 prompt file, using built-in template", "path", cfg.PromptStage2File)
+	}
+
 	cl := classifier.New(generate, classifier.Config{
 		Timeout:            time.Duration(cfg.ClassifierTimeout) * time.Second,
 		TrustProjectWrites: cfg.TrustProjectWrites != nil && *cfg.TrustProjectWrites,
 		FailOpen:           cfg.FailOpen,
+		Prompts:            prompts,
+		Environment:        cfg.Environment,
+		TranscriptMaxChars: cfg.TranscriptMaxChars,
 	}, rules)
 
 	result := cl.Classify(
